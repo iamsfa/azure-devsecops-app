@@ -1,0 +1,129 @@
+name: Azure Production CD Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target deployment environment'
+        required: true
+        default: 'prod'
+        type: choice
+        options:
+          - prod
+          - staging
+      deploy_infrastructure:
+        description: 'Run Terraform apply before deploying the container'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: azure-devsecops-app
+
+jobs:
+  terraform-apply:
+    name: Provision Azure Infrastructure (Terraform)
+    runs-on: ubuntu-latest
+    if: ${{ inputs.deploy_infrastructure }}
+    defaults:
+      run:
+        working-directory: terraform
+    outputs:
+      resource_group_name: ${{ steps.tf_outputs.outputs.resource_group_name }}
+      acr_name: ${{ steps.tf_outputs.outputs.acr_name }}
+      container_app_name: ${{ steps.tf_outputs.outputs.container_app_name }}
+      container_app_url: ${{ steps.tf_outputs.outputs.container_app_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Export Azure subscription ID for Terraform
+        run: echo "ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init
+        run: terraform init
+
+      - name: Terraform Plan
+        run: terraform plan -var="environment=${{ inputs.environment }}" -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve tfplan
+
+      - name: Export Terraform outputs
+        id: tf_outputs
+        run: |
+          echo "resource_group_name=$(terraform output -raw resource_group_name)" >> "$GITHUB_OUTPUT"
+          echo "acr_name=$(terraform output -raw acr_name)" >> "$GITHUB_OUTPUT"
+          echo "container_app_name=$(terraform output -raw container_app_name)" >> "$GITHUB_OUTPUT"
+          echo "container_app_url=$(terraform output -raw container_app_url)" >> "$GITHUB_OUTPUT"
+
+  deploy-azure-container-app:
+    name: Build, Scan & Deploy to Azure Container Apps
+    runs-on: ubuntu-latest
+    needs: [terraform-apply]
+    if: ${{ always() && (needs.terraform-apply.result == 'success' || needs.terraform-apply.result == 'skipped') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Azure deployment targets
+        id: targets
+        run: |
+          RG="${{ needs.terraform-apply.outputs.resource_group_name || vars.AZURE_RESOURCE_GROUP }}"
+          ACR="${{ needs.terraform-apply.outputs.acr_name || vars.AZURE_ACR_NAME }}"
+          APP="${{ needs.terraform-apply.outputs.container_app_name || vars.AZURE_CONTAINER_APP_NAME }}"
+          if [[ -z "$RG" || -z "$ACR" || -z "$APP" ]]; then
+            echo "Missing Azure deployment targets. Enable deploy_infrastructure or set AZURE_RESOURCE_GROUP, AZURE_ACR_NAME, and AZURE_CONTAINER_APP_NAME repository variables."
+            exit 1
+          fi
+          echo "rg=$RG" >> "$GITHUB_OUTPUT"
+          echo "acr=$ACR" >> "$GITHUB_OUTPUT"
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        run: |
+          docker build -t "${{ steps.targets.outputs.acr }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}" .
+
+      - name: Scan image with Trivy before ACR push
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: '${{ steps.targets.outputs.acr }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}'
+          format: 'table'
+          vuln-type: 'os,library'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+          hide-progress: true
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Push scanned image to Azure Container Registry
+        run: |
+          az acr login --name "${{ steps.targets.outputs.acr }}"
+          docker push "${{ steps.targets.outputs.acr }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+      - name: Deploy new revision to Azure Container Apps
+        run: |
+          az containerapp update             --name "${{ steps.targets.outputs.app }}"             --resource-group "${{ steps.targets.outputs.rg }}"             --image "${{ steps.targets.outputs.acr }}.azurecr.io/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+
+      - name: Verify live /health endpoint
+        run: |
+          FQDN=$(az containerapp show             --name "${{ steps.targets.outputs.app }}"             --resource-group "${{ steps.targets.outputs.rg }}"             --query properties.configuration.ingress.fqdn -o tsv)
+          echo "Deployed URL: https://$FQDN"
+          curl -sf --retry 6 --retry-delay 5 "https://$FQDN/health"
