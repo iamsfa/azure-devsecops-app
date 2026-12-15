@@ -107,19 +107,36 @@ jobs:
       - name: Run container smoke test and non-root check
         run: |
           docker run -d --name smoke-test -p 8000:8000 -e APP_ENV=ci "${{ env.IMAGE_NAME }}:${{ github.sha }}"
-          echo "Checking /health endpoint..."
-          curl -sf --retry 5 --retry-delay 2 --retry-connrefused http://localhost:8000/health | grep -q 'healthy'
+
+          echo "Waiting for /health endpoint..."
+          HEALTH_RESPONSE=""
+          for i in $(seq 1 15); do
+            if HEALTH_RESPONSE=$(curl -sS --fail http://localhost:8000/health 2>/dev/null); then
+              echo "Health response: $HEALTH_RESPONSE"
+              break
+            fi
+            echo "Attempt $i: waiting for Gunicorn..."
+            sleep 1
+          done
+
+          echo "$HEALTH_RESPONSE" | grep -q 'healthy'
+
           echo "Checking / endpoint..."
-          curl -sf http://localhost:8000/ | grep -q 'running'
+          HOME_RESPONSE=$(curl -sS --fail http://localhost:8000/)
+          echo "Home response: $HOME_RESPONSE"
+          echo "$HOME_RESPONSE" | grep -q 'running'
+
           echo "Verifying non-root container user..."
           CONTAINER_USER=$(docker exec smoke-test whoami)
           echo "Container running as: $CONTAINER_USER"
           test "$CONTAINER_USER" = "appuser"
           docker rm -f smoke-test
 
-      - name: Clean up smoke test container on failure
+      - name: Print container logs and clean up on failure
         if: failure()
-        run: docker rm -f smoke-test || true
+        run: |
+          docker logs smoke-test || true
+          docker rm -f smoke-test || true
 
       - name: Run Trivy container vulnerability report
         uses: aquasecurity/trivy-action@v0.36.0
